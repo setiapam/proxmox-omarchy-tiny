@@ -14,7 +14,6 @@ set -Eeuo pipefail
 shopt -s inherit_errexit
 
 APP="Omarchy Tiny"
-NSAPP="omarchy-tiny-vm"
 DEFAULT_OMARCHY_VERSION="4.6.0"
 OMARCHY_SITE_URL="https://omarchy.org/"
 OMARCHY_ISO_FALLBACK_URL="https://iso.omarchy.org/omarchy-${DEFAULT_OMARCHY_VERSION}-x86.iso"
