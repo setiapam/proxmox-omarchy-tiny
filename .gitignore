@@ -1,0 +1,5 @@
+.DS_Store
+*.iso
+*.qcow2
+*.log
+/tmp/
