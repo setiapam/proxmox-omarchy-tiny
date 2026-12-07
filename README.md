@@ -26,6 +26,10 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/setiapam/proxmox-omarchy
   1. **`unattended` (Recommended)**: Fully automated install + SSH/Tailscale optional setup + auto-boot into Omarchy Tiny.
   2. **`deferred`**: Automated disk install without storing credentials in `cidata.iso` (`defer-provisioning`); first boot runs Omarchy OOBE and lands in Omarchy Tiny.
   3. **`interactive`**: Boots the standard Omarchy ISO with no `cidata.iso`; run `omarchy system tiny on` after installing.
+- **Safe by Default**:
+  - `--finalize <vmid>` / `--wait`: detaches the installer ISO + cidata, pins the boot order to the disk and deletes the credentials file, so a later restart can never silently reinstall the VM.
+  - ISO integrity check (ISO9660 `CD001` magic) rejects truncated 6 GiB downloads before they become a mystery installer failure.
+  - `qemu-guest-agent` installed and enabled on first boot (`--no-guest-agent` to opt out), so `qm guest cmd/exec` works immediately.
 
 ## Default VM Profile (Tuned for Omarchy Tiny)
 
@@ -33,19 +37,27 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/setiapam/proxmox-omarchy
 |---|---|---|
 | Machine / BIOS | `q35` / `OVMF` (UEFI) | Secure Boot OFF during install (`pre-enrolled-keys=0`); enable later via `omarchy-boot-secure` |
 | CPU | `4` cores (`host`) | Recommended for KVM + Wayland performance |
-| RAM | `4096 MiB` (4 GB) | Omarchy Tiny idles at ~350 MiB (minimum 2048 MiB) |
+| RAM | `8192 MiB` (8 GB) | Tiny idles at ~350 MiB; 8 GB leaves headroom for Gradle/Flutter/Docker (minimum 2048 MiB, wizard warns below 8192) |
 | Disk | `40 GiB` | `virtio-scsi-single`, `discard=on,iothread=1,ssd=1` (Btrfs + LUKS2 + Snapper) |
-| Display (VGA) | `virtio` | Advanced mode also offers `virtio-gl` (VirGL), `qxl`, `std` |
+| Display (VGA) | `std` | Standard VGA renders in the Proxmox console. `virtio`/`virtio-gl` are **SPICE-only** — they show `Display output is not active` in noVNC and hide the installer/LUKS prompt |
 | TPM 2.0 | Enabled | Virtual `tpmstate0` (`v2.0`) ready for Secure Boot / TPM2 unlock |
 | Serial Console | Disabled | Preserves graphical LUKS unlock splash under OVMF |
 
 ## Post-Install Steps
 
-1. **Security Cleanup (Unattended mode)** — `cidata.iso` contains your LUKS passphrase and password hash. Detach and delete it right after installation completes:
+0. **Detach the installer ISO as soon as the install finishes (mandatory).** With the ISO still attached and boot order `scsi0;ide2`, a plain power-cycle re-enters the unattended installer, which **overwrites the ESP** — the VM then dies with `BdsDxe: failed to load Boot0004 "UEFI QEMU QEMU HARDDISK": Not Found` / `No bootable option or device was found`. Finalize in one idempotent step:
    ```bash
-   qm set <VMID> --ide3 none && rm -f /var/lib/vz/template/iso/omarchy-cidata-<VMID>.iso
+   # detaches ide2 (installer ISO) + ide3 (cidata), pins boot order to scsi0, deletes cidata
+   bash -c "$(curl -fsSL https://raw.githubusercontent.com/setiapam/proxmox-omarchy-tiny/main/vm/omarchy-tiny-vm.sh)" --finalize <VMID>
    ```
-2. **Install Proxmox Guest Agent (inside the VM)** — stock Omarchy does not bundle `qemu-guest-agent` or `spice-vdagent`:
+   Or run the installer with `--wait`: it polls the guest agent and finalizes automatically once the install completes.
+
+1. **Security Cleanup (Unattended mode)** — `cidata.iso` contains your LUKS passphrase and password hash. The `--finalize` step above already deletes it; if you clean up manually, detach **both** CD-ROMs:
+   ```bash
+   qm set <VMID> --ide2 none --ide3 none --boot 'order=scsi0'
+   rm -f /var/lib/vz/template/iso/omarchy-cidata-<VMID>.iso
+   ```
+2. **Proxmox Guest Agent** — installed and enabled automatically on first boot (`runcmd` in `cidata.iso`), so `qm guest cmd <VMID> ping` works out of the box. Opt out with `--no-guest-agent` in `build-cidata.sh`, or run the helper manually if you disabled it:
    ```bash
    bash -c "$(curl -fsSL https://raw.githubusercontent.com/setiapam/proxmox-omarchy-tiny/main/scripts/post-install-guest.sh)"
    ```
@@ -56,8 +68,28 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/setiapam/proxmox-omarchy
    omarchy system tiny on       # Reboot back into Omarchy Tiny
    ```
 
+## Growing the Disk
+
+Omarchy formats the root as **Btrfs inside LUKS2 with `sector_size=4096`**. Resizing the volume in Proxmox and then running the "obvious" commands is enough to lock yourself out:
+
+```text
+parted /dev/sda resizepart 2 100%
+device-mapper: reload ioctl on ... failed: Invalid argument
+The device size is not multiple of the requested sector size.
+```
+
+If the partition does not end on a multiple of 4096 bytes, dm-crypt refuses to load the mapping and the machine drops to the LUKS prompt forever — while the passphrase itself is still valid (`cryptsetup open --test-passphrase` returns 0). Nothing is corrupted.
+
+Use the helper instead, which does the alignment arithmetic, resizes the mapping and grows the filesystem:
+
+```bash
+# after increasing the disk size in Proxmox (Hardware -> Hard Disk -> Resize)
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/setiapam/proxmox-omarchy-tiny/main/scripts/resize-disk.sh)"
+```
+
 ## Proxmox VM Constraints & Tips
 
+- **Console shows `Display output is not active`**: you are using `virtio`/`virtio-gl` VGA, which has no scanout for Proxmox noVNC (web *and* mobile). Switch with `qm set <VMID> --vga std` — this also becomes the installer default.
 - **LUKS Full-Disk Encryption**: Every Omarchy install is encrypted. By default, every reboot requires entering the disk passphrase in the Proxmox console. For headless/remote VMs that must reboot unattended, run `omarchy-setup-security-passwordless-login` inside the VM after first boot (note: this stores an unlock key in the initramfs).
 - **VirGL (`virtio-gl`) Acceleration**: If you choose `virtio-gl` in Advanced Settings, make sure `libgl1` and `libegl1` are installed on the Proxmox host (`apt install libgl1 libegl1`) and connect with **SPICE**.
 - **Remote Desktop UX**: Proxmox noVNC works for setup, but for daily desktop use prefer **SPICE**, **Sunshine + Moonlight** (`omarchy-install-service-sunshine`), or **SSH / Tailscale**.
@@ -83,6 +115,7 @@ You can also generate `cidata.iso` independently (e.g. for Packer, Terraform, or
 
 - [`vm/omarchy-tiny-vm.sh`](vm/omarchy-tiny-vm.sh) — Self-contained Proxmox VE interactive VM installer script.
 - [`scripts/build-cidata.sh`](scripts/build-cidata.sh) — Standalone CLI generator for Omarchy unattended + Tiny `cidata.iso`.
+- [`scripts/resize-disk.sh`](scripts/resize-disk.sh) — Guest-side helper to grow the LUKS2 (`sector_size=4096`) + Btrfs root after enlarging the VM disk.
 - [`scripts/post-install-guest.sh`](scripts/post-install-guest.sh) — Guest-side helper to install `qemu-guest-agent` & `spice-vdagent` and verify Tiny state.
 - [`tests/test-build-cidata.sh`](tests/test-build-cidata.sh) — Automated test suite validating JSON schemas, partition math, and the Tiny auto-arm watcher.
 

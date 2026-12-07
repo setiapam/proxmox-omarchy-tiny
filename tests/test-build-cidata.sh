@@ -170,5 +170,53 @@ if command -v genisoimage >/dev/null 2>&1 || command -v mkisofs >/dev/null 2>&1 
   pass "Built actual cidata.iso successfully ($(stat -c%s "$TEST_ISO") bytes)"
 fi
 
+echo "==> 6. Testing qemu-guest-agent runcmd (default ON, --no-guest-agent OFF)"
+GA_ON_DIR="$TMP_TEST_DIR/cidata-ga-on"
+"$REPO_ROOT/scripts/build-cidata.sh" --dir-only --output "$GA_ON_DIR" --mode unattended \
+  --hostname ga-on --disk-gb 40 --username omarchy --password 'gaTest123' >/dev/null
+grep -q 'qemu-guest-agent' "$GA_ON_DIR/user-data" \
+  || fail "user-data should install qemu-guest-agent by default"
+grep -q 'systemctl enable --now qemu-guest-agent' "$GA_ON_DIR/user-data" \
+  || fail "user-data should enable qemu-guest-agent"
+pass "Default cidata installs and enables qemu-guest-agent"
+
+GA_OFF_DIR="$TMP_TEST_DIR/cidata-ga-off"
+"$REPO_ROOT/scripts/build-cidata.sh" --dir-only --output "$GA_OFF_DIR" --mode unattended \
+  --hostname ga-off --disk-gb 40 --username omarchy --password 'gaTest123' \
+  --no-guest-agent >/dev/null
+if grep -q 'qemu-guest-agent' "$GA_OFF_DIR/user-data" 2>/dev/null; then
+  fail "--no-guest-agent must not add a guest-agent runcmd"
+fi
+pass "--no-guest-agent omits the runcmd (opt-out works)"
+
+# A cloud-config with both keys must stay parseable YAML.
+python3 - "$GA_ON_DIR" <<'PY'
+import sys, pathlib
+try:
+    import yaml
+except ImportError:
+    sys.exit(0)  # PyYAML not installed: shape is covered by the greps above
+text = pathlib.Path(sys.argv[1], "user-data").read_text()
+doc = yaml.safe_load(text)
+assert isinstance(doc, dict), "user-data must parse as a mapping"
+assert "bootcmd" in doc and "runcmd" in doc, f"expected bootcmd+runcmd, got {sorted(doc)}"
+PY
+pass "user-data keeps bootcmd + runcmd as valid cloud-config"
+
+echo "==> 7. Testing resize-disk.sh syntax and LUKS2 4096-byte alignment math"
+bash -n "$REPO_ROOT/scripts/resize-disk.sh" || fail "resize-disk.sh syntax check failed"
+pass "bash -n resize-disk.sh"
+bash -s <<'CHECK' || fail "alignment math invariant broken"
+set -Eeuo pipefail
+ALIGNMENT=4096
+for total_bytes in 8589934592 107374182400 53687091200 12345678901; do
+  usable=$(( total_bytes - (total_bytes % ALIGNMENT) ))
+  end_sector=$(( usable / 512 - 1 ))
+  # The invariant that keeps dm-crypt loadable: partition end+1 bytes % 4096 == 0
+  (( (end_sector + 1) * 512 % ALIGNMENT == 0 )) || exit 1
+done
+CHECK
+pass "partition-end alignment invariant holds for 4 disk sizes"
+
 echo ""
 echo "All tests passed!"

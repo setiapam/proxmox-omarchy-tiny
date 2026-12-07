@@ -145,12 +145,14 @@ default_settings() {
   MACHINE="q35"
   CPU_TYPE="host"
   CORE_COUNT="4"
-  RAM_SIZE="4096"
+  RAM_SIZE="8192"
   DISK_SIZE="40"
   DISK_CACHE="none"
-  VGA_TYPE="virtio"
+  VGA_TYPE="std"
   ENABLE_TPM="yes"
   ENABLE_SERIAL="no"
+  ENABLE_GUEST_AGENT="yes"
+  WAIT_FOR_INSTALL="no"
   BRG="vmbr0"
   MAC=$(gen_mac)
   VLAN=""
@@ -319,17 +321,20 @@ advanced_settings() {
 
   RAM_SIZE=$(whiptail --backtitle "Proxmox VE Helper Script — ${APP}" \
     --title "ALLOCATE RAM (MiB)" \
-    --inputbox "Allocate RAM in MiB (Tiny idles at ~350 MiB; 4096 MiB recommended, 2048 MiB minimum):" 10 68 "$RAM_SIZE" \
+    --inputbox "Allocate RAM in MiB.\n\nTiny idles at ~350 MiB, but development work (Gradle/Flutter/Docker) needs headroom:\n  8192 MiB recommended · 4096 MiB minimum for Tiny-only use" 13 72 "$RAM_SIZE" \
     3>&1 1>&2 2>&3) || die "User cancelled."
   [[ "$RAM_SIZE" =~ ^[0-9]+$ ]] && (( RAM_SIZE >= 2048 )) || die "RAM must be >= 2048 MiB."
+  if (( RAM_SIZE < 8192 )); then
+    msg_warn "RAM ${RAM_SIZE} MiB is below the 8192 MiB recommendation — language-server and Gradle builds may thrash swap and appear to hang."
+  fi
 
   VGA_TYPE=$(whiptail --backtitle "Proxmox VE Helper Script — ${APP}" \
     --title "DISPLAY / VGA ADAPTER" \
-    --radiolist "Choose Display Adapter:" 14 72 4 \
-    "virtio"    "VirtIO-GPU (Recommended baseline for Wayland/Hyprland)" ON \
-    "virtio-gl" "VirGL GPU (3D accel via SPICE; requires host GPU render node)" OFF \
+    --radiolist "Choose Display Adapter:\n\nNOTE: Proxmox noVNC (web + mobile console) has NO virtio scanout. With 'virtio' or\n'virtio-gl' the console shows \"Display output is not active\" and you cannot see the\ninstaller or the LUKS prompt. Pick those ONLY if you connect with SPICE." 18 76 4 \
+    "std"       "Standard VGA (works in Proxmox noVNC — recommended)" ON \
+    "virtio"    "VirtIO-GPU (SPICE only — blank console in Proxmox web UI)" OFF \
+    "virtio-gl" "VirGL 3D accel (SPICE only; needs host GPU render node)" OFF \
     "qxl"       "SPICE (QXL)" OFF \
-    "std"       "Standard VGA" OFF \
     3>&1 1>&2 2>&3) || die "User cancelled."
 
   if whiptail --backtitle "Proxmox VE Helper Script — ${APP}" \
@@ -452,6 +457,16 @@ download_omarchy_iso() {
   if (( downloaded_size < MIN_ISO_BYTES )); then
     rm -f "$tmp_path"
     die "Downloaded ISO is unexpectedly small (${downloaded_size} bytes). Check network/URL: ${OMARCHY_ISO_URL}"
+  fi
+
+  # Integrity sanity: every ISO9660 image carries "CD001" at offset 0x8001.
+  # A truncated 6 GiB download otherwise only shows up as a mysterious
+  # installer failure inside the VM, with no hint about the real cause.
+  local iso_magic
+  iso_magic=$(dd if="$tmp_path" bs=1 skip=32769 count=5 status=none 2>/dev/null || true)
+  if [[ "$iso_magic" != "CD001" ]]; then
+    rm -f "$tmp_path"
+    die "Downloaded file is not a valid ISO9660 image (magic '${iso_magic:-none}' != 'CD001'). Re-run the script to retry the download."
   fi
 
   mv -f "$tmp_path" "$iso_path"
@@ -752,6 +767,15 @@ bootcmd:
   - [ bash, -c, "echo '${watcher_b64}' | base64 -d >/run/arm-omarchy-tiny.sh && chmod 0755 /run/arm-omarchy-tiny.sh && (systemd-run --unit=arm-omarchy-tiny --collect /bin/bash /run/arm-omarchy-tiny.sh || nohup /run/arm-omarchy-tiny.sh >/dev/null 2>&1 &)" ]
 EOF
 
+  # `--agent 1` only exposes the virtio-serial channel; stock Omarchy ships no
+  # qemu-guest-agent, so without this `qm guest cmd/exec` fails forever.
+  if [[ "$ENABLE_GUEST_AGENT" == "yes" ]]; then
+    cat >> "${cidata_dir}/user-data" <<'EOF'
+runcmd:
+  - [ bash, -c, "pacman -S --noconfirm --needed qemu-guest-agent spice-vdagent && systemctl enable --now qemu-guest-agent" ]
+EOF
+  fi
+
   local tmp_iso="${TEMP_DIR}/cidata.iso"
   case "$ISO_BUILDER" in
     genisoimage)
@@ -835,16 +859,73 @@ EOF
   msg_ok "Created ${APP} VM ${BL}(${HN}, ID ${VMID})${CL}"
 }
 
+# Detach installer ISO + cidata, pin boot order to the disk and delete the
+# credential-bearing cidata file. Idempotent: safe to run repeatedly.
+#
+# Why this exists: with `--boot "order=scsi0;ide2"` and the ISO still attached,
+# a plain power-cycle BEFORE cleanup re-enters the unattended installer and
+# overwrites the ESP. The VM then dies with:
+#   BdsDxe: failed to load Boot0004 "UEFI QEMU QEMU HARDDISK": Not Found
+#   BdsDxe: No bootable option or device was found.
+finalize_vm() {
+  local vmid="${1:-}"
+  [[ -n "$vmid" ]] || die "Usage: $0 --finalize <vmid>"
+  qm status "$vmid" >/dev/null 2>&1 || die "VM ${vmid} does not exist."
+
+  local cidata_vol cidata_path
+  cidata_vol=$(qm config "$vmid" | sed -n 's/^ide3: \([^,]*\).*/\1/p')
+  qm set "$vmid" --ide2 none --ide3 none --boot "order=scsi0" >/dev/null
+  msg_ok "VM ${vmid}: installer ISO + cidata detached, boot order pinned to scsi0"
+
+  if [[ -n "$cidata_vol" ]]; then
+    cidata_path=$(pvesm path "$cidata_vol" 2>/dev/null || true)
+    if [[ -n "$cidata_path" && -f "$cidata_path" ]]; then
+      rm -f "$cidata_path"
+      msg_ok "Removed cidata ISO (it contained your credentials): ${BL}${cidata_path}${CL}"
+    fi
+  fi
+  echo -e "${TAB}If the VM is still running the installer, reboot it now."
+}
+
+# Poll the guest agent (installed by the cidata runcmd) as the "install is done"
+# signal, then finalize automatically.
+wait_for_install_and_finalize() {
+  local vmid="$1" waited=0 limit=1800
+  msg_info "Waiting for the unattended install to finish (polling the guest agent, max 30 min)"
+  while (( waited < limit )); do
+    if qm guest cmd "$vmid" ping >/dev/null 2>&1; then
+      msg_ok "Guest agent answered after ${waited}s — install finished"
+      finalize_vm "$vmid"
+      return 0
+    fi
+    sleep 15
+    waited=$((waited + 15))
+    msg_info "  ... ${waited}s elapsed (watch the installer in the Proxmox console)"
+  done
+  msg_warn "Timed out after $((limit / 60)) min. When the install finishes, run: $0 --finalize ${vmid}"
+  return 1
+}
+
 main() {
+  # Non-interactive subcommand: clean up an already-installed VM.
+  if [[ "${1:-}" == "--finalize" ]]; then
+    TEMP_DIR=$(mktemp -d)
+    finalize_vm "${2:-}"
+    exit 0
+  fi
+  local wait_requested=0
+  if [[ "${1:-}" == "--wait" ]]; then wait_requested=1; fi
+
   header_info
   preflight_checks
 
   TEMP_DIR=$(mktemp -d)
   default_settings
+  [[ "$wait_requested" == "1" ]] && WAIT_FOR_INSTALL="yes"
 
   if ! whiptail --backtitle "Proxmox VE Helper Script — ${APP}" \
     --title "${APP^^} VM" \
-    --yesno "This will create a new ${APP} Virtual Machine on Proxmox VE.\n\nDefaults (optimized for Omarchy Tiny):\n• 4 CPU Cores (host)  • 4 GB RAM (Tiny idles ~350 MB)\n• 40 GB Disk (VirtIO-SCSI)  • UEFI (OVMF) + q35 + TPM 2.0\n• VirtIO-GPU  • Auto-boot into Omarchy Tiny\n\nProceed?" 15 68; then
+    --yesno "This will create a new ${APP} Virtual Machine on Proxmox VE.\n\nDefaults (optimized for Omarchy Tiny):\n• 4 CPU Cores (host)  • 8 GB RAM (Tiny idles ~350 MB; 8 GB leaves room for builds)\n• 40 GB Disk (VirtIO-SCSI)  • UEFI (OVMF) + q35 + TPM 2.0\n• Standard VGA (visible in the Proxmox console)  • Auto-boot into Omarchy Tiny\n\nProceed?" 16 70; then
     echo -e "\n${CROSS}${YW}Cancelled by user.${CL}"
     exit 0
   fi
@@ -898,6 +979,10 @@ main() {
     msg_ok "Started ${APP} VM (${VMID})"
   fi
 
+  if [[ "$WAIT_FOR_INSTALL" == "yes" && "$START_VM" == "yes" && "$INSTALL_MODE" != "interactive" ]]; then
+    wait_for_install_and_finalize "$VMID" || true
+  fi
+
   echo -e "\n${INFO}${BOLD}${GN}${APP} VM Configuration Summary:${CL}"
   echo -e "${TAB}${DGN}VM ID:        ${BGN}${VMID}${CL}"
   echo -e "${TAB}${DGN}Hostname:     ${BGN}${HN}${CL}"
@@ -910,14 +995,16 @@ main() {
     echo -e "${TAB}1. Open the VM Console in Proxmox to watch the unattended install complete (~1-3 min)."
     echo -e "${TAB}2. After automatic reboot, enter your LUKS disk passphrase at the boot prompt."
     echo -e "${TAB}3. The VM will auto-login straight into ${BOLD}Omarchy Tiny${CL} (Super+Space for Tiny launcher)."
-    echo -e "${TAB}4. ${RD}Security cleanup:${CL} remove cidata.iso (it contains credentials) once install finishes:"
-    echo -e "${TAB}   ${BL}qm set ${VMID} --ide3 none && rm -f '${CIDATA_ISO_PATH}'${CL}"
+    echo -e "${TAB}4. ${RD}MANDATORY once the install finishes${CL} — this detaches the installer ISO (${RD}skipping it lets a plain restart silently reinstall and wipe the ESP${CL}), detaches cidata.iso, pins the boot order to the disk and deletes the credentials file:"
+    echo -e "${TAB}   ${BL}qm set ${VMID} --ide2 none --ide3 none --boot 'order=scsi0' && rm -f '${CIDATA_ISO_PATH}'${CL}"
+    echo -e "${TAB}   or, with this script saved locally: ${BL}$0 --finalize ${VMID}${CL}"
   elif [[ "$INSTALL_MODE" == "deferred" ]]; then
     echo -e "${TAB}1. Open the VM Console: the disk installs automatically and reboots."
     echo -e "${TAB}2. On first boot, complete the Omarchy OOBE (pick keyboard, username, and password)."
     echo -e "${TAB}3. Your new account will automatically boot into ${BOLD}Omarchy Tiny${CL}."
-    echo -e "${TAB}4. Clean up cidata.iso after install:"
-    echo -e "${TAB}   ${BL}qm set ${VMID} --ide3 none && rm -f '${CIDATA_ISO_PATH}'${CL}"
+    echo -e "${TAB}4. ${RD}MANDATORY once the install finishes${CL} — detach the installer ISO + cidata (a plain restart before this silently reinstalls):"
+    echo -e "${TAB}   ${BL}qm set ${VMID} --ide2 none --ide3 none --boot 'order=scsi0' && rm -f '${CIDATA_ISO_PATH}'${CL}"
+    echo -e "${TAB}   or, with this script saved locally: ${BL}$0 --finalize ${VMID}${CL}"
   else
     echo -e "${TAB}1. Open the VM Console and complete the Omarchy installer wizard."
     echo -e "${TAB}2. After booting into Omarchy, enable persistent Tiny mode:"

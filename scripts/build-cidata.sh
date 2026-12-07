@@ -34,6 +34,7 @@ Options:
   --ssh-key KEY            SSH public key string (or @/path/to/key.pub)
   --tailscale-key KEY      Tailscale auth key (tskey-auth-...)
   --no-tiny                Do not arm Omarchy Tiny automatically
+  --no-guest-agent         Do not auto-install qemu-guest-agent on first boot
   -h, --help               Show this help
 EOF
 }
@@ -52,6 +53,7 @@ LANGUAGE="en"
 SSH_KEY=""
 TAILSCALE_KEY=""
 AUTO_TINY=1
+GUEST_AGENT=1
 
 while (( $# > 0 )); do
   case "$1" in
@@ -69,6 +71,7 @@ while (( $# > 0 )); do
     --ssh-key) SSH_KEY="$2"; shift 2 ;;
     --tailscale-key) TAILSCALE_KEY="$2"; shift 2 ;;
     --no-tiny) AUTO_TINY=0; shift ;;
+    --no-guest-agent) GUEST_AGENT=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -377,6 +380,19 @@ WATCHER
 #cloud-config
 bootcmd:
   - [ bash, -c, "echo '${watcher_b64}' | base64 -d >/run/arm-omarchy-tiny.sh && chmod 0755 /run/arm-omarchy-tiny.sh && (systemd-run --unit=arm-omarchy-tiny --collect /bin/bash /run/arm-omarchy-tiny.sh || nohup /run/arm-omarchy-tiny.sh >/dev/null 2>&1 &)" ]
+EOF
+fi
+
+# qemu-guest-agent: `qm set --agent 1` only exposes the virtio-serial channel;
+# stock Omarchy ships no agent, so `qm guest cmd/exec` fails until it is
+# installed in the guest. Install it on first boot so host tooling just works.
+if (( GUEST_AGENT == 1 )); then
+  if [[ ! -f "${CIDATA_DIR}/user-data" ]]; then
+    printf '#cloud-config\n' > "${CIDATA_DIR}/user-data"
+  fi
+  cat >> "${CIDATA_DIR}/user-data" <<'EOF'
+runcmd:
+  - [ bash, -c, "pacman -S --noconfirm --needed qemu-guest-agent spice-vdagent && systemctl enable --now qemu-guest-agent" ]
 EOF
 fi
 
